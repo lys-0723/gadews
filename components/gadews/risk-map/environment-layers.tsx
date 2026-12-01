@@ -1,10 +1,13 @@
 "use client";
+import { MarineAreaRange } from "./marine-area-range";
 import { HeatwaveGrid } from "./heatwave-grid";
 import { EnvironmentPixel } from "./environment-pixel";
 import { useEffect, useState } from "react";
 import { CircleMarker, Popup, Rectangle, TileLayer, Tooltip, useMap } from "react-leaflet";
 import { useLocale } from "../locale-provider";
-import { gridPalette } from "../environment/environment-map-controls";
+import { nativeCellHalfWidth } from "@/lib/gadews/environment/map-range";
+import { gridBreaks, gridPalette } from "@/lib/gadews/environment/ocean-legend";
+import { numberText, unitText } from "@/lib/gadews/environment/format";
 import {
   station,
   siteIds,
@@ -18,13 +21,16 @@ import {
   type Feed,
 } from "@/lib/gadews/environment/snapshot";
 export interface EnvironmentMaps {
+  focusRevision?: number;
+  onSiteChange?: (site: Site) => void;
+  day?: string;
   heatMonth: number;
   delivery: Delivery | null;
   layer: OceanLayer;
   points: boolean;
   site: Site | null;
 }
-function ReferenceDetail({ site, feeds, now }: { site: Site; feeds: Feed[]; now: number }) {
+function ReferenceDetail({ site, feeds, now, day }: { site: Site; feeds: Feed[]; now: number; day?: string }) {
   const { t } = useLocale();
   const keys =
     site === "offshore"
@@ -45,9 +51,11 @@ function ReferenceDetail({ site, feeds, now }: { site: Site; feeds: Feed[]; now:
               {f ? t(...names[f.id]) : id} · {t("资料不足", "Insufficient data")}
             </p>
           );
-        const i = timeIndex(s.times, now),
-          field = s.fields.find((v) => v.key === "precipitation") ?? s.fields[0],
-          value = field.values[i];
+        const field = s.fields.find((v) => v.key === "precipitation") ?? s.fields[0];
+        const matching = day ? s.times.flatMap((time, i) => time.slice(0, 10) === day ? [i] : []) : [];
+        const i = day ? (matching.find(index => field.values[index] !== null) ?? matching[0] ?? -1) : timeIndex(s.times, now);
+        if (i < 0) return <p key={id}>{t(...names[f.id])} · {t("所选日无资料", "No data for this day")}</p>;
+        const value = field.values[i];
         return (
           <p key={id}>
             <a href={s.source} target="_blank" rel="noreferrer">
@@ -55,7 +63,7 @@ function ReferenceDetail({ site, feeds, now }: { site: Site; feeds: Feed[]; now:
             </a>
             <br />
             {variables[field.key] ? t(...variables[field.key]) : field.key} ·{" "}
-            {value === null ? t("缺测", "Missing") : Number(value.toFixed(3)) + " " + field.unit} ·{" "}
+            {value === null ? t("缺测", "Missing") : numberText(value) + " " + unitText(field.unit)} ·{" "}
             {s.times[i]} UTC {overdue(f, now) && t("（超期/待更新）", " (stale/pending)")}
           </p>
         );
@@ -89,7 +97,7 @@ function MarineTiles({
     <>
       <TileLayer
         url={"https://wmts.marine.copernicus.eu/teroWmts?" + q + "&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}"}
-        opacity={0.6}
+        opacity={1}
         zIndex={3}
         maxNativeZoom={9}
         attribution="E.U. Copernicus Marine Service"
@@ -106,16 +114,17 @@ function MarineTiles({
     </>
   );
 }
-export function EnvironmentLayers({ delivery, layer, points, site, heatMonth }: EnvironmentMaps) {
+export function EnvironmentLayers({ delivery, layer, points, site, heatMonth, day, onSiteChange, focusRevision }: EnvironmentMaps) {
   const map = useMap(),
     { t } = useLocale();
   useEffect(() => {
     if (site) map.setView([station[site][2], station[site][3]], site === "offshore" ? 7 : 6);
-  }, [map, site]);
+  }, [map, site, focusRevision]);
   const feeds = delivery?.snapshot.feeds ?? [],
     f = feeds.find((s) => s.id === layer);
   return (
     <>
+      {f && (f.raster || f.grid || f.heatMaps) && <MarineAreaRange key={"range:" + f.id + (f.raster?.time ?? "")} feed={f} month={heatMonth}/>}
       {f?.heatMaps && <HeatwaveGrid encoded={f.heatMaps[heatMonth]} month={f.series[0].times[heatMonth]}/>}
       {f?.raster && <MarineTiles key={f.raster.layer + f.raster.time} raster={f.raster} />}
       {f?.raster && <EnvironmentPixel key={f.id + f.raster.time} id={f.id} time={f.raster.time} />}
@@ -123,8 +132,8 @@ export function EnvironmentLayers({ delivery, layer, points, site, heatMonth }: 
         f.grid.points.map(([lat, lon, value]) => {
           if (value === null) return null;
           const sst = layer === "oisst",
-            half = sst ? 0.125 : 0.01875;
-          const stops = sst ? [20, 25, 30] : [0.3, 1, 3];
+            half = nativeCellHalfWidth(f.id);
+          const stops = sst ? gridBreaks.oisst : gridBreaks.viirs;
           const color = gridPalette[stops.filter((n) => value >= n).length];
           return (
             <Rectangle
@@ -133,7 +142,7 @@ export function EnvironmentLayers({ delivery, layer, points, site, heatMonth }: 
                 [lat - half, lon - half],
                 [lat + half, lon + half],
               ]}
-              pathOptions={{ stroke: false, fillOpacity: 0.65, fillColor: color }}
+              pathOptions={{ stroke: false, fillOpacity: 1, fillColor: color }}
             >
               <Popup>
                 <strong>{t(...names[f.id])}</strong>
@@ -154,6 +163,7 @@ export function EnvironmentLayers({ delivery, layer, points, site, heatMonth }: 
           <CircleMarker
             key={id}
             center={[station[id][2], station[id][3]]}
+            eventHandlers={{click: () => onSiteChange?.(id)}}
             radius={8}
             pathOptions={{ color: "#f1ffff", weight: 2, fillColor: "#126c79", fillOpacity: 1 }}
           >
@@ -161,7 +171,7 @@ export function EnvironmentLayers({ delivery, layer, points, site, heatMonth }: 
               {t(station[id][0], station[id][1])} · {t("环境代表点", "Environmental reference")}
             </Tooltip>
             <Popup>
-              <ReferenceDetail site={id} feeds={feeds} now={delivery.asOf} />
+              <ReferenceDetail site={id} feeds={feeds} now={delivery.asOf} day={day} />
             </Popup>
           </CircleMarker>
         ))}
